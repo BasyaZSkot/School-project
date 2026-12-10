@@ -1,4 +1,6 @@
 from contextlib import closing
+import os
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -7,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from src.parcers import accounts, monitoring
+from src.parcers import account_security, accounts, monitoring
 from src.parcers.api import app
 
 
@@ -65,6 +67,55 @@ class PasswordAndPrivacyTests(unittest.TestCase):
         })
         self.assertEqual(correct.status_code, 200)
         self.assertEqual(correct.json()["user"]["id"], user["id"])
+
+    def test_native_login_form_uses_post_and_authenticates(self):
+        self.register(self.a, "native@example.test")
+        self.a.post("/auth/logout", headers=self.csrf(self.a))
+        page = self.a.get("/login?next=%2Fmonitoring")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('method="post" action="/api/auth/login"', page.text)
+        token = re.search(r'name="_csrf" value="([^"]+)"', page.text).group(1)
+        response = self.a.post("/api/auth/login", data={
+            "email": "native@example.test",
+            "password": "a strong password",
+            "_csrf": token,
+            "next": "/monitoring",
+        }, follow_redirects=False)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "/monitoring")
+        self.assertTrue(self.a.get("/api/auth/me").json()["authenticated"])
+
+    def test_logout_revokes_copied_session(self):
+        self.register(self.a, "session@example.test")
+        copied_cookie = self.a.cookies.get("multimarket_session")
+        self.b.cookies.update({"multimarket_session": copied_cookie})
+        self.assertTrue(self.b.get("/api/auth/me").json()["authenticated"])
+        self.a.post("/auth/logout", headers=self.csrf(self.a))
+        self.assertFalse(self.a.get("/api/auth/me").json()["authenticated"])
+        self.assertFalse(self.b.get("/api/auth/me").json()["authenticated"])
+
+    def test_configured_local_admin_requires_verified_email(self):
+        with patch.dict(os.environ, {"MULTIMARKET_ADMIN_EMAILS": "admin@example.test"}):
+            user = self.register(self.a, "admin@example.test")
+            self.assertEqual(user["role"], "user")
+            self.assertEqual(self.a.get("/admin").status_code, 403)
+            token = account_security.issue(user["id"], "verify")
+            verified = self.a.post(
+                "/api/auth/email/confirm",
+                json={"token": token},
+                headers=self.csrf(self.a),
+            )
+            self.assertEqual(verified.status_code, 200)
+            self.assertEqual(self.a.get("/admin").status_code, 200)
+            users = self.a.get("/api/admin/users").json()["users"]
+            self.assertEqual(users[0]["role"], "admin")
+
+    def test_csv_export_escapes_spreadsheet_formulas(self):
+        self.register(self.a, "csv@example.test")
+        self.create(self.a, title='=HYPERLINK("https://evil.example","open")')
+        response = self.a.get("/api/monitors/export.csv")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("'=HYPERLINK", response.text)
 
     def test_validation_duplicate_and_csrf(self):
         self.assertEqual(self.a.post("/api/auth/register", json={

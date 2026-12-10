@@ -52,6 +52,12 @@ def _connect() -> Iterator[sqlite3.Connection]:
             attempted_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_auth_attempts ON auth_attempts(key, attempted_at);
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            expires_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
         """)
         columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
         if "password_hash" not in columns:
@@ -72,6 +78,57 @@ def _connect() -> Iterator[sqlite3.Connection]:
 def init_db() -> None:
     with _connect():
         pass
+
+
+def create_session(user_id: str) -> str:
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
+    now = time.time()
+    with _connect() as db:
+        db.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now,))
+        db.execute(
+            "INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+            (token_hash, user_id, now + 60 * 60 * 24 * 14),
+        )
+    return token
+
+
+def session_active(token: str | None, user_id: str) -> bool:
+    if not token:
+        return False
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with _connect() as db:
+        row = db.execute(
+            "SELECT 1 FROM auth_sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?",
+            (token_hash, user_id, time.time()),
+        ).fetchone()
+    return row is not None
+
+
+def revoke_session(token: str | None) -> None:
+    if not token:
+        return
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with _connect() as db:
+        db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+
+
+def promote_configured_admin(user_id: str, admin_emails: set[str]) -> dict[str, Any] | None:
+    allowed = {email.strip().lower() for email in admin_emails if email.strip()}
+    with _connect() as db:
+        row = db.execute(
+            "SELECT provider, email, email_verified FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if (
+            row
+            and row["provider"] == "local"
+            and row["email_verified"]
+            and row["email"]
+            and row["email"].strip().lower() in allowed
+        ):
+            db.execute("UPDATE users SET role = 'admin' WHERE id = ?", (user_id,))
+        return _to_dict(db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone())
 
 
 def _password_hash(password: str, salt: str) -> str:

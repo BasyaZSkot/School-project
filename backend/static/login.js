@@ -2,8 +2,13 @@ const providerStatus = document.querySelector("#provider-status");
 const errorBox = document.querySelector("#login-error");
 const query = new URLSearchParams(window.location.search);
 const requestedNext = query.get("next") || "/account";
-const target = new URL(requestedNext, location.origin);
-const next = target.origin === location.origin && !requestedNext.includes("\\") ? target.pathname + target.search : "/account";
+let next = "/account";
+try {
+  const target = new URL(requestedNext, location.origin);
+  if (target.origin === location.origin && !requestedNext.includes("\\")) next = target.pathname + target.search;
+} catch {
+  // Malformed return paths fall back to the account page.
+}
 let registering = false;
 const passwordForm = document.querySelector("#password-form");
 const passwordInput = document.querySelector("#login-password");
@@ -45,6 +50,7 @@ passwordForm.addEventListener("submit", async event => {
 
 const errors = {
   cancelled: "Вход отменён. Вы можете попробовать ещё раз.",
+  credentials: "Неверный email или пароль.",
   provider: "Не удалось подтвердить аккаунт. Проверьте настройки OAuth и повторите вход."
 };
 if (errors[query.get("error")]) {

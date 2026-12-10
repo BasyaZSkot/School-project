@@ -1,20 +1,21 @@
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
+from html import escape
 import asyncio
 import csv
 import hmac
 import os
 import secrets
 from io import StringIO
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import accounts, monitoring, oauth, account_security, library, mailer, notifications, feature_api, wb_media
@@ -138,12 +139,30 @@ def _admin_emails() -> set[str]:
 
 def _current_user(request: Request) -> dict | None:
     user = accounts.get_user(request.session.get("user_id"))
-    if user and request.session.get("auth_version",0)!=user["auth_version"]:
-        request.session.clear();user=None
+    session_id = request.session.get("session_id")
+    if user and (
+        request.session.get("auth_version", 0) != user["auth_version"]
+        or not accounts.session_active(session_id, user["id"])
+    ):
+        accounts.revoke_session(session_id)
+        request.session.clear()
+        user = None
     if user is None and request.session.get("user_id"):
-        request.session.pop("user_id", None)
-        request.session.pop("csrf_token", None)
+        accounts.revoke_session(session_id)
+        request.session.clear()
     return user
+
+
+def _start_session(request: Request, user: dict) -> None:
+    accounts.revoke_session(request.session.get("session_id"))
+    session_id = accounts.create_session(user["id"])
+    request.session.clear()
+    request.session.update(
+        user_id=user["id"],
+        auth_version=user["auth_version"],
+        session_id=session_id,
+        csrf_token=secrets.token_urlsafe(32),
+    )
 
 
 def _require_user(request: Request) -> dict:
@@ -162,9 +181,9 @@ def _require_admin(request: Request) -> dict:
     return user
 
 
-def _check_csrf(request: Request) -> None:
+def _check_csrf(request: Request, supplied: str | None = None) -> None:
     expected = request.session.get("csrf_token", "")
-    supplied = request.headers.get("x-csrf-token", "")
+    supplied = supplied if supplied is not None else request.headers.get("x-csrf-token", "")
     if not expected or not supplied or not hmac.compare_digest(expected, supplied):
         raise HTTPException(status_code=403, detail="Проверка запроса не пройдена")
 
@@ -176,6 +195,10 @@ def _safe_next_path(value: str | None) -> str:
     if parsed.scheme or parsed.netloc or not parsed.path.startswith("/") or parsed.path.startswith("//"):
         return "/account"
     return parsed.path + (("?" + parsed.query) if parsed.query else "")
+
+
+def _login_error_location(error: str, next_path: str) -> str:
+    return f"/login?error={quote(error, safe='')}&next={quote(_safe_next_path(next_path), safe='')}"
 
 
 def _private_page(path: Path) -> FileResponse:
@@ -205,8 +228,15 @@ async def delivery_page():
 
 
 @app.get("/login", include_in_schema=False)
-async def login_page():
-    return FileResponse(STATIC_DIR / "login.html")
+async def login_page(request: Request):
+    csrf_token = request.session.get("csrf_token")
+    if not csrf_token:
+        csrf_token = secrets.token_urlsafe(32)
+        request.session["csrf_token"] = csrf_token
+    next_path = escape(_safe_next_path(request.query_params.get("next")), quote=True)
+    html = (STATIC_DIR / "login.html").read_text(encoding="utf-8")
+    html = html.replace("{{csrf_token}}", csrf_token).replace("{{next_path}}", next_path)
+    return Response(content=html, media_type="text/html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/account", include_in_schema=False)
@@ -280,8 +310,7 @@ def password_register(payload: PasswordRegister, request: Request):
         user = accounts.register_user(email=payload.email, password=payload.password, name=payload.name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    request.session.clear()
-    request.session.update(user_id=user["id"],auth_version=user["auth_version"], csrf_token=secrets.token_urlsafe(32))
+    _start_session(request, user)
     sent=False
     if mailer.settings():
         try:mailer.action_email(user,"verify",account_security.issue(user["id"],"verify"));sent=True
@@ -290,15 +319,41 @@ def password_register(payload: PasswordRegister, request: Request):
 
 
 @app.post("/api/auth/login")
-def password_login(payload: PasswordLogin, request: Request):
-    _check_csrf(request)
+async def password_login(request: Request):
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    is_form = content_type == "application/x-www-form-urlencoded"
+    form_data = {}
+    if is_form:
+        form_data = parse_qs((await request.body()).decode("utf-8", "replace"), keep_blank_values=True)
+        data = {
+            "email": form_data.get("email", [""])[0],
+            "password": form_data.get("password", [""])[0],
+        }
+        _check_csrf(request, form_data.get("_csrf", [""])[0])
+    elif content_type == "application/json":
+        try:
+            data = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Некорректный запрос") from exc
+        _check_csrf(request)
+    else:
+        raise HTTPException(status_code=415, detail="Неподдерживаемый формат запроса")
+    try:
+        payload = PasswordLogin.model_validate(data)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Укажите email и пароль.") from exc
     if not accounts.allow_auth_attempt(payload.email, request.client.host if request.client else "unknown"):
         raise HTTPException(status_code=429, detail="Слишком много попыток. Попробуйте через 15 минут.")
     user = accounts.authenticate_user(email=payload.email, password=payload.password)
     if not user:
+        if is_form:
+            next_path = form_data.get("next", ["/account"])[0]
+            return RedirectResponse(_login_error_location("credentials", next_path), status_code=303)
         raise HTTPException(status_code=401, detail="Неверный email или пароль")
-    request.session.clear()
-    request.session.update(user_id=user["id"],auth_version=user["auth_version"], csrf_token=secrets.token_urlsafe(32))
+    _start_session(request, user)
+    if is_form:
+        next_path = form_data.get("next", ["/account"])[0]
+        return RedirectResponse(_safe_next_path(next_path), status_code=303)
     return {"user": user, "authenticated": True}
 
 
@@ -312,6 +367,7 @@ async def begin_oauth(provider: str, request: Request):
         destination = oauth.authorization_url(provider, state, verifier)
     except ValueError as exc:
         raise HTTPException(status_code=503, detail="Вход через этот сервис ещё не настроен") from exc
+    accounts.revoke_session(request.session.get("session_id"))
     request.session.clear()
     accounts.save_oauth_transaction(state=state, provider=provider, verifier=verifier)
     request.session["oauth_state"] = state
@@ -342,7 +398,7 @@ async def finish_oauth(provider: str, request: Request):
         raise HTTPException(status_code=400, detail="Сессия входа истекла. Начните вход заново.")
     if request.query_params.get("error") or not request.query_params.get("code"):
         request.session.clear()
-        return RedirectResponse("/login?error=cancelled", status_code=303)
+        return RedirectResponse(_login_error_location("cancelled", next_path), status_code=303)
     try:
         profile = await oauth.fetch_profile(provider, request.query_params["code"], verifier)
         user = accounts.login_user(
@@ -356,11 +412,8 @@ async def finish_oauth(provider: str, request: Request):
         )
     except (httpx.HTTPError, ValueError, KeyError) as exc:
         request.session.clear()
-        return RedirectResponse("/login?error=provider", status_code=303)
-    request.session.clear()
-    request.session["user_id"] = user["id"]
-    request.session["auth_version"] = user["auth_version"]
-    request.session["csrf_token"] = secrets.token_urlsafe(32)
+        return RedirectResponse(_login_error_location("provider", next_path), status_code=303)
+    _start_session(request, user)
     return RedirectResponse(next_path, status_code=303)
 
 
@@ -368,6 +421,7 @@ async def finish_oauth(provider: str, request: Request):
 async def logout(request: Request):
     if request.session.get("user_id"):
         _check_csrf(request)
+    accounts.revoke_session(request.session.get("session_id"))
     request.session.clear()
     return {"logged_out": True}
 
@@ -582,6 +636,15 @@ async def get_monitors(request: Request):
     return {"monitors": monitoring.list_monitors(_require_user(request)["id"])}
 
 
+def _csv_cell(value):
+    if isinstance(value, str) and (
+        value.startswith(("\t", "\r", "\n"))
+        or value.lstrip().startswith(("=", "+", "-", "@"))
+    ):
+        return "'" + value
+    return value
+
+
 @app.get("/api/monitors/export.csv")
 async def export_monitors(request: Request):
     user = _require_user(request)
@@ -589,11 +652,11 @@ async def export_monitors(request: Request):
     writer = csv.writer(output)
     writer.writerow(["title", "marketplace", "product_url", "current_price", "currency", "active", "last_status"])
     for monitor in monitoring.list_monitors(user["id"]):
-        writer.writerow([
+        writer.writerow(_csv_cell(value) for value in (
             monitor["title"], monitor["marketplace"], monitor["product_url"],
             monitor["current_price"], monitor["currency"], monitor["active"],
             monitor["last_status"],
-        ])
+        ))
     return Response(
         content="\ufeff" + output.getvalue(),
         media_type="text/csv; charset=utf-8",
@@ -648,5 +711,5 @@ async def get_alerts(
     return {"alerts": monitoring.list_alerts(monitor_id, limit, user["id"])}
 
 
-feature_api.install(app,_require_user,_check_csrf,STATIC_DIR)
+feature_api.install(app, _require_user, _check_csrf, STATIC_DIR, _admin_emails)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

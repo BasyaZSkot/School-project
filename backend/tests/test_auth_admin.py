@@ -76,6 +76,17 @@ class AuthAndAdminApiTests(unittest.TestCase):
         fetch_profile.assert_awaited_once()
         return callback
 
+    def test_oauth_redirects_use_the_configured_callback_and_pkce(self):
+        for provider, expected_uri in (
+            ("google", "http://localhost:8000/auth/google/callback"),
+            ("yandex", "http://localhost:8000/auth/yandex/callback"),
+        ):
+            with self.subTest(provider=provider):
+                response, params = self._oauth_start(provider)
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(params["redirect_uri"], [expected_uri])
+                self.assertEqual(params["code_challenge_method"], ["S256"])
+
     def test_google_login_creates_session_and_bootstraps_admin(self):
         callback = self._login("admin@example.test", "/admin")
         self.assertEqual(callback.status_code, 303)
@@ -128,6 +139,27 @@ class AuthAndAdminApiTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 303)
         self.assertEqual(response.headers["location"], "/account")
+
+    def test_oauth_provider_failure_preserves_the_requested_page(self):
+        _, params = self._oauth_start(next_path="/admin")
+        with (
+            patch.dict(os.environ, {
+                "GOOGLE_CLIENT_ID": "google-client-id",
+                "GOOGLE_CLIENT_SECRET": "google-client-secret",
+                "GOOGLE_REDIRECT_URI": "http://localhost:8000/auth/google/callback",
+            }),
+            patch("src.parcers.api.oauth.fetch_profile", new_callable=AsyncMock) as fetch_profile,
+        ):
+            fetch_profile.side_effect = ValueError("provider failure")
+            response = self.client.get(
+                "/auth/google/callback",
+                params={"code": "authorization-code", "state": params["state"][0]},
+                follow_redirects=False,
+            )
+        query = parse_qs(urlparse(response.headers["location"]).query)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(query["error"], ["provider"])
+        self.assertEqual(query["next"], ["/admin"])
 
     def test_regular_account_cannot_open_admin_panel_or_api(self):
         callback = self._login("member@example.test")
