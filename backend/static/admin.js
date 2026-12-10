@@ -11,6 +11,7 @@ function node(tag, className, text) {
   if (text !== undefined) result.textContent = text;
   return result;
 }
+const providerNames = { google: "Google", yandex: "Яндекс", local: "Почта и пароль" };
 
 async function loadUsers() {
   showMessage("");
@@ -37,7 +38,7 @@ async function loadUsers() {
       const identity = node("div", "admin-user-identity");
       identity.append(node("strong", "", user.name || "Пользователь"));
       identity.append(node("span", "", user.email || "Email не указан"));
-      identity.append(node("small", "", user.provider === "google" ? "Google" : "Яндекс"));
+      identity.append(node("small", "", providerNames[user.provider] || user.provider || "Неизвестный способ"));
       const role = document.createElement("select");
       role.className = "admin-role-select";
       role.setAttribute("aria-label", "Роль пользователя " + (user.name || ""));

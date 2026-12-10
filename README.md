@@ -59,7 +59,7 @@ http://localhost:8000/auth/yandex/callback
 
 Заполни `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `YANDEX_CLIENT_ID`, `YANDEX_CLIENT_SECRET` в `.env`. При локальном запуске открывай приложение по `http://localhost:8000`, чтобы домен совпадал с callback. Адреса возврата задаются в `GOOGLE_REDIRECT_URI` и `YANDEX_REDIRECT_URI`; для другого порта или домена используй соответствующий URL и внеси его в настройки OAuth-провайдера. В Google адрес должен совпадать полностью с зарегистрированным. В Yandex укажи схему, хост, порт и путь callback.
 
-Чтобы назначить первого администратора, укажи его email в `MULTIMARKET_ADMIN_EMAILS` до первого входа. Для постоянных окружений задай случайный `MULTIMARKET_SESSION_SECRET` и `MULTIMARKET_COOKIE_SECURE=true` при работе сайта по HTTPS. Файл `.env` игнорируется Git и не должен попадать в коммиты. Официальные инструкции: [Google OAuth для веб-сервера](https://developers.google.com/identity/protocols/oauth2/web-server) и [регистрация приложения Яндекс ID](https://yandex.com/dev/id/doc/en/register-client).
+Чтобы назначить первого администратора, укажи его email в `MULTIMARKET_ADMIN_EMAILS` до первого OAuth-входа. Для локального аккаунта включи SMTP: указанный адрес получит роль администратора после подтверждения почты. Для постоянных окружений задай случайный `MULTIMARKET_SESSION_SECRET` и `MULTIMARKET_COOKIE_SECURE=true` при работе сайта по HTTPS. Файл `.env` игнорируется Git и не должен попадать в коммиты. Официальные инструкции: [Google OAuth для веб-сервера](https://developers.google.com/identity/protocols/oauth2/web-server) и [регистрация приложения Яндекс ID](https://yandex.com/dev/id/doc/en/register-client).
 
 ## Дополнительные JSON-фиды
 

@@ -27,7 +27,9 @@
       <h1>Вход в аккаунт</h1>
       <p class="auth-intro">Войдите, чтобы сохранять товары и следить за ценами.</p>
       <div id="login-error" class="auth-message" role="status" hidden></div>
-      <form id="password-form" class="password-form">
+      <form id="password-form" class="password-form" method="post" action="/api/auth/login">
+        <input type="hidden" name="_csrf" value="{{csrf_token}}">
+        <input type="hidden" name="next" value="{{next_path}}">
         <label id="name-field" hidden>Имя<input id="login-name" name="name" autocomplete="name" maxlength="160"></label>
         <label>Электронная почта<input id="login-email" name="email" type="email" autocomplete="username" required maxlength="254"></label>
         <label>Пароль<input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="128"></label>

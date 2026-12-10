@@ -33,7 +33,7 @@ class NotificationUpdate(BaseModel):
     telegram_enabled: bool | None = None
 
 
-def install(app,require_user,check_csrf,static_dir):
+def install(app,require_user,check_csrf,static_dir,admin_emails):
     router=APIRouter()
 
     @router.get("/favorites",include_in_schema=False)
@@ -114,8 +114,11 @@ def install(app,require_user,check_csrf,static_dir):
     @router.post("/api/auth/email/confirm")
     def confirm_email(payload:TokenRequest,request:Request):
         check_csrf(request)
-        try:account_security.consume(payload.token,"verify")
-        except ValueError as exc:raise HTTPException(status_code=400,detail=str(exc)) from exc
+        try:
+            user_id = account_security.consume(payload.token, "verify")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        accounts.promote_configured_admin(user_id, admin_emails())
         return {"message":"Почта подтверждена."}
 
     @router.get("/api/notification-settings")
