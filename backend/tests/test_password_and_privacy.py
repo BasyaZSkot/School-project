@@ -1,4 +1,5 @@
 from contextlib import closing
+import os
 import re
 import sqlite3
 import tempfile
@@ -87,7 +88,7 @@ class PasswordAndPrivacyTests(unittest.TestCase):
     def test_logout_revokes_copied_session(self):
         self.register(self.a, "session@example.test")
         copied_cookie = self.a.cookies.get("multimarket_session")
-        self.b.cookies.set("multimarket_session", copied_cookie, domain="testserver", path="/")
+        self.b.cookies.update({"multimarket_session": copied_cookie})
         self.assertTrue(self.b.get("/api/auth/me").json()["authenticated"])
         self.a.post("/auth/logout", headers=self.csrf(self.a))
         self.assertFalse(self.a.get("/api/auth/me").json()["authenticated"])
